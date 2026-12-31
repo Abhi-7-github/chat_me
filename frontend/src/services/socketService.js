@@ -1,11 +1,5 @@
 import { io } from 'socket.io-client';
 
-/**
- * Socket.IO Client Service for Lee Chat
- *
- * Prepared for real-time messaging, typing indicators, presence, and multi-device sync.
- * Currently operates in offline-safe demo mode until `VITE_SOCKET_URL` backend is running.
- */
 class SocketService {
   constructor() {
     this.socket = null;
@@ -13,16 +7,16 @@ class SocketService {
   }
 
   connect(token) {
-    const url = import.meta.env.VITE_SOCKET_URL;
-    if (!url) {
-      // Demo mode: no live socket server configured yet
-      this.connected = true;
-      return null;
+    if (!token) return null;
+    const url = import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000';
+
+    if (this.socket) {
+      this.socket.disconnect();
     }
 
     this.socket = io(url, {
       auth: { token },
-      transports: ['websocket'],
+      transports: ['websocket', 'polling'],
       autoConnect: true,
     });
 
@@ -45,9 +39,13 @@ class SocketService {
     this.connected = false;
   }
 
-  emit(event, payload) {
+  emit(event, payload, ack) {
     if (this.socket && this.socket.connected) {
-      this.socket.emit(event, payload);
+      if (typeof ack === 'function') {
+        this.socket.emit(event, payload, ack);
+      } else {
+        this.socket.emit(event, payload);
+      }
     }
   }
 

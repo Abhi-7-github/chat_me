@@ -27,9 +27,10 @@ export const registerSchema = {
       phoneNumber: z
         .string()
         .trim()
-        .regex(/^\+?[1-9]\d{6,14}$/, 'Invalid phone number format')
+        .transform((v) => v.replace(/[\s()-]/g, ''))
+        .pipe(z.string().regex(/^\+?[1-9]\d{6,14}$/, 'Invalid phone number format'))
         .optional(),
-      password: z.string().min(8).max(128),
+      password: z.string().min(6, 'Password must be at least 6 characters').max(128),
       device: deviceInfoSchema,
     })
     .refine((data) => Boolean(data.email || data.phoneNumber), {
