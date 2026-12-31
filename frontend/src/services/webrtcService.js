@@ -18,7 +18,11 @@ class WebRTCService {
   }
 
   async initPeerConnection({ targetUserId, callId, media, onLocalStream, onRemoteStream }) {
+    const preservedCandidates =
+      this.pendingCandidatesCallId === callId ? [...this.pendingCandidates] : [];
     this.cleanup();
+    this.pendingCandidates = preservedCandidates;
+    this.pendingCandidatesCallId = callId;
     this.targetUserId = targetUserId;
     this.callId = callId;
     this.onLocalStream = onLocalStream;
@@ -38,10 +42,16 @@ class WebRTCService {
     });
 
     this.pc.ontrack = (event) => {
+      const incomingTrack = event.track;
+      if (incomingTrack && !this.remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
+        this.remoteStream.addTrack(incomingTrack);
+      }
       event.streams[0]?.getTracks().forEach((track) => {
-        this.remoteStream.addTrack(track);
+        if (!this.remoteStream.getTracks().some((t) => t.id === track.id)) {
+          this.remoteStream.addTrack(track);
+        }
       });
-      this.onRemoteStream?.(this.remoteStream);
+      this.onRemoteStream?.(new MediaStream(this.remoteStream.getTracks()));
     };
 
     this.pc.onicecandidate = (event) => {
@@ -103,9 +113,13 @@ class WebRTCService {
     await this.flushPendingCandidates();
   }
 
-  async handleRemoteIceCandidate(candidate) {
+  async handleRemoteIceCandidate(candidate, callId = null) {
     if (!candidate) return;
     if (!this.pc || !this.pc.remoteDescription) {
+      if (callId && this.pendingCandidatesCallId && this.pendingCandidatesCallId !== callId) {
+        this.pendingCandidates = [];
+      }
+      if (callId) this.pendingCandidatesCallId = callId;
       this.pendingCandidates.push(candidate);
       return;
     }
@@ -141,6 +155,7 @@ class WebRTCService {
 
   cleanup() {
     this.pendingCandidates = [];
+    this.pendingCandidatesCallId = null;
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = null;
