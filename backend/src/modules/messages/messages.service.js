@@ -5,7 +5,11 @@ import { ScheduledMessage } from '../../models/ScheduledMessage.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { assertConversationParticipant } from '../conversations/conversations.service.js';
 import { isBlockedBetween } from '../privacy/privacy.service.js';
-import { emitToConversation, emitToUser } from '../../sockets/socket.emitter.js';
+import {
+  emitToConversation,
+  emitToConversationParticipants,
+  emitToUser,
+} from '../../sockets/socket.emitter.js';
 import { SOCKET_EVENTS } from '../../sockets/socket.events.js';
 
 export async function listConversationMessages({
@@ -34,7 +38,12 @@ export async function listConversationMessages({
 
   const rows = await Message.find(query)
     .sort({ createdAt: sortOrder })
-    .limit(limit + 1);
+    .limit(limit + 1)
+    .populate({
+      path: 'replyToMessageId',
+      select: 'senderId encryptedPayload deletedForEveryoneAt',
+      populate: { path: 'senderId', select: 'username displayName' },
+    });
 
   const hasMore = rows.length > limit;
   const sliced = hasMore ? rows.slice(0, limit) : rows;
@@ -107,10 +116,19 @@ export async function sendMessage({
     clientMessageId: payload.clientMessageId,
     messageType: payload.messageType || 'text',
     encryptedPayload: payload.encryptedPayload,
+    attachment: payload.attachment ?? undefined,
     replyToMessageId: payload.replyToMessageId ?? null,
     forwardedFrom: payload.forwardedFrom ?? undefined,
     expiresAt: payload.expiresAt ? new Date(payload.expiresAt) : null,
   });
+
+  if (message.replyToMessageId) {
+    await message.populate({
+      path: 'replyToMessageId',
+      select: 'senderId encryptedPayload deletedForEveryoneAt',
+      populate: { path: 'senderId', select: 'username displayName' },
+    });
+  }
 
   const now = message.createdAt || new Date();
 
@@ -139,9 +157,11 @@ export async function sendMessage({
 
   const messageJson = message.toJSON();
 
-  // Broadcast after persistence
-  emitToConversation(
+  // Broadcast after persistence to both conversation room and all participant user rooms
+  const participantIds = conversation.participants.map((p) => p.userId);
+  emitToConversationParticipants(
     conversationId,
+    participantIds,
     SOCKET_EVENTS.MESSAGE_NEW,
     { message: messageJson },
     excludeSocketId,
@@ -262,13 +282,32 @@ export async function toggleReaction({ messageId, userId, emoji }) {
   return payload;
 }
 
-export async function markMessageDelivered({ messageId, userId, deviceId }) {
+export async function toggleStarMessage({ messageId, userId }) {
   const message = await Message.findById(messageId);
   if (!message) {
     throw new ApiError(404, 'Message not found', { code: 'MESSAGE_NOT_FOUND' });
   }
 
   await assertConversationParticipant(message.conversationId, userId);
+
+  const alreadyStarred = message.starredBy.some((id) => String(id) === String(userId));
+  if (alreadyStarred) {
+    message.starredBy = message.starredBy.filter((id) => String(id) !== String(userId));
+  } else {
+    message.starredBy.push(userId);
+  }
+
+  await message.save();
+  return { messageId: String(message._id), starred: !alreadyStarred };
+}
+
+export async function markMessageDelivered({ messageId, userId, deviceId }) {
+  const message = await Message.findById(messageId);
+  if (!message) {
+    throw new ApiError(404, 'Message not found', { code: 'MESSAGE_NOT_FOUND' });
+  }
+
+  const conversation = await assertConversationParticipant(message.conversationId, userId);
 
   const alreadyDelivered = message.deliveredTo.some(
     (d) => String(d.userId) === String(userId) && String(d.deviceId) === String(deviceId),
@@ -279,14 +318,20 @@ export async function markMessageDelivered({ messageId, userId, deviceId }) {
     message.deliveredTo.push({ userId, deviceId, at });
     await message.save();
 
-    emitToConversation(message.conversationId, SOCKET_EVENTS.MESSAGE_STATUS, {
-      conversationId: String(message.conversationId),
-      messageId: String(message._id),
-      status: 'delivered',
-      userId: String(userId),
-      deviceId: String(deviceId),
-      at,
-    });
+    const participantIds = conversation.participants.map((p) => p.userId);
+    emitToConversationParticipants(
+      message.conversationId,
+      participantIds,
+      SOCKET_EVENTS.MESSAGE_STATUS,
+      {
+        conversationId: String(message.conversationId),
+        messageId: String(message._id),
+        status: 'delivered',
+        userId: String(userId),
+        deviceId: String(deviceId),
+        at,
+      },
+    );
   }
 
   return { messageId: String(message._id), status: 'delivered' };
@@ -309,29 +354,33 @@ export async function markConversationRead({ conversationId, userId, deviceId, m
     },
   );
 
-  if (targetMessageId) {
-    await Message.updateOne(
-      {
-        _id: targetMessageId,
-        conversationId,
-        'readBy.userId': { $ne: userId },
+  await Message.updateMany(
+    {
+      conversationId,
+      senderId: { $ne: userId },
+      'readBy.userId': { $ne: userId },
+    },
+    {
+      $push: {
+        readBy: { userId, deviceId, at: now },
       },
-      {
-        $push: {
-          readBy: { userId, deviceId, at: now },
-        },
-      },
-    );
-  }
+    },
+  );
 
-  emitToConversation(conversationId, SOCKET_EVENTS.MESSAGE_STATUS, {
-    conversationId: String(conversationId),
-    messageId: targetMessageId ? String(targetMessageId) : null,
-    status: 'read',
-    userId: String(userId),
-    deviceId: String(deviceId),
-    at: now,
-  });
+  const participantIds = conversation.participants.map((p) => p.userId);
+  emitToConversationParticipants(
+    conversationId,
+    participantIds,
+    SOCKET_EVENTS.MESSAGE_STATUS,
+    {
+      conversationId: String(conversationId),
+      messageId: targetMessageId ? String(targetMessageId) : null,
+      status: 'read',
+      userId: String(userId),
+      deviceId: String(deviceId),
+      at: now,
+    },
+  );
 
   return {
     conversationId: String(conversationId),

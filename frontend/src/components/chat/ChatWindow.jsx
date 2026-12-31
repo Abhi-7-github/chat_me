@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import Avatar from '../common/Avatar';
 import ChatMessageItem from './ChatMessageItem';
+import { socketService } from '../../services/socketService';
 
 const EMOJIS = ['😀', '🔥', '🚀', '👍', '❤️', '🎉', '✅', '🙏', '😎', '💡'];
 
@@ -52,6 +53,10 @@ export default function ChatWindow({
   const endRef = useRef(null);
   const imageInputRef = useRef(null);
   const docInputRef = useRef(null);
+  const typingTimeoutRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordStartRef = useRef(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -92,6 +97,11 @@ export default function ChatWindow({
       replyTo,
       sender: currentUser,
     });
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    socketService.emit('typing:stop', { conversationId: conversation.id });
     setDraft('');
     setPendingAttachment(null);
     setEmojiOpen(false);
@@ -104,24 +114,59 @@ export default function ChatWindow({
     if (!file) return;
     const kb = Math.max(1, Math.round(file.size / 1024));
     const size = kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
-    setPendingAttachment({ kind, name: file.name, size });
+    setPendingAttachment({ kind, name: file.name, size, file });
     setAttachOpen(false);
     e.target.value = '';
   };
 
-  const handleVoiceSend = () => {
+  const handleVoiceSend = async () => {
     if (!recordingVoice) {
-      setRecordingVoice(true);
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const recorder = new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        recordStartRef.current = Date.now();
+
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        };
+
+        recorder.onstop = () => {
+          stream.getTracks().forEach((t) => t.stop());
+          const elapsedSec = Math.max(
+            1,
+            Math.round((Date.now() - (recordStartRef.current || Date.now())) / 1000),
+          );
+          const mins = Math.floor(elapsedSec / 60);
+          const secs = String(elapsedSec % 60).padStart(2, '0');
+          const mimeType = recorder.mimeType || 'audio/webm';
+          const blob = new Blob(audioChunksRef.current, { type: mimeType });
+          const ext = mimeType.includes('ogg') ? 'ogg' : 'webm';
+          const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mimeType });
+          const kb = Math.max(1, Math.round(file.size / 1024));
+
+          onSendMessage(conversation.id, {
+            text: `Voice message (${mins}:${secs})`,
+            attachment: { kind: 'audio', name: file.name, size: `${kb} KB`, file },
+            replyTo,
+            sender: currentUser,
+          });
+          onClearReply();
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setRecordingVoice(true);
+      } catch {
+        setRecordingVoice(false);
+      }
       return;
     }
+
     setRecordingVoice(false);
-    onSendMessage(conversation.id, {
-      text: 'Voice message (0:08)',
-      attachment: { kind: 'audio', name: 'voice-note-008.ogg', size: '64 KB' },
-      replyTo,
-      sender: currentUser,
-    });
-    onClearReply();
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
   };
 
   let lastDateGroup = null;
@@ -166,7 +211,7 @@ export default function ChatWindow({
             type="button"
             onClick={() =>
               onStartCall({
-                contactId: conversation.id,
+                contactId: conversation.peerUserId || conversation.id,
                 name: conversation.name,
                 initials: conversation.initials,
                 avatarColor: conversation.avatarColor,
@@ -184,7 +229,7 @@ export default function ChatWindow({
             type="button"
             onClick={() =>
               onStartCall({
-                contactId: conversation.id,
+                contactId: conversation.peerUserId || conversation.id,
                 name: conversation.name,
                 initials: conversation.initials,
                 avatarColor: conversation.avatarColor,
@@ -462,7 +507,22 @@ export default function ChatWindow({
         <input
           type="text"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setDraft(val);
+            if (!conversation?.id || String(conversation.id).startsWith('conv_')) return;
+            socketService.emit('typing:start', { conversationId: conversation.id });
+            if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+            typingTimeoutRef.current = setTimeout(() => {
+              socketService.emit('typing:stop', { conversationId: conversation.id });
+            }, 1500);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              handleSubmit(e);
+            }
+          }}
           placeholder={
             recordingVoice
               ? 'Recording voice message... Click mic to send'

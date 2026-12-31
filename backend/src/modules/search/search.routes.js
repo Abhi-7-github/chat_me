@@ -31,7 +31,7 @@ router.get(
     const users = await User.find({
       _id: { $ne: req.user.id },
       status: 'active',
-      $or: [{ username: regex }, { displayName: regex }],
+      $or: [{ username: regex }, { displayName: regex }, { email: regex }, { phoneNumber: regex }],
     })
       .select('username displayName avatarUrl bio')
       .limit(req.query.limit);

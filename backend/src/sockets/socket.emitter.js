@@ -8,6 +8,11 @@ export function getIO() {
   return ioInstance;
 }
 
+export function joinUserToConversation(userId, conversationId) {
+  if (!ioInstance) return;
+  ioInstance.in(`user:${String(userId)}`).socketsJoin(`conv:${String(conversationId)}`);
+}
+
 export function emitToConversation(conversationId, event, payload, excludeSocketId = null) {
   if (!ioInstance) return;
   const room = `conv:${String(conversationId)}`;
@@ -15,6 +20,26 @@ export function emitToConversation(conversationId, event, payload, excludeSocket
     ioInstance.to(room).except(excludeSocketId).emit(event, payload);
   } else {
     ioInstance.to(room).emit(event, payload);
+  }
+}
+
+export function emitToConversationParticipants(
+  conversationId,
+  participantUserIds,
+  event,
+  payload,
+  excludeSocketId = null,
+) {
+  if (!ioInstance) return;
+  const rooms = [
+    `conv:${String(conversationId)}`,
+    ...participantUserIds.map((id) => `user:${String(id)}`),
+  ];
+  const target = ioInstance.to(rooms);
+  if (excludeSocketId) {
+    target.except(excludeSocketId).emit(event, payload);
+  } else {
+    target.emit(event, payload);
   }
 }
 

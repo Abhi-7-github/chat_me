@@ -1,13 +1,9 @@
 import { create } from 'zustand';
-import {
-  initialCalls,
-  initialContacts,
-  initialConversations,
-  initialDevices,
-} from '../data/mockData';
 import { authService } from '../services/authService';
 import { chatService } from '../services/chatService';
 import { socketService } from '../services/socketService';
+import { webrtcService } from '../services/webrtcService';
+import { startRingtone, stopRingtone } from '../utils/ringtone';
 
 function getInitials(name = '') {
   return (
@@ -41,18 +37,38 @@ function getCurrentUserId() {
   return null;
 }
 
-function mapMessage(msg, participants = []) {
+function mapMessage(msg, participants = [], currentUserId = null) {
   const senderId = String(msg.senderId?._id ?? msg.senderId);
   const participant = participants.find(
     (p) => String(p.userId?._id ?? p.userId) === senderId
   );
   const senderName =
+    msg.senderId?.displayName ||
+    msg.senderId?.username ||
     participant?.userId?.displayName ||
     participant?.userId?.username ||
     'User';
 
+  let replyTo = null;
+  if (msg.replyToMessageId && typeof msg.replyToMessageId === 'object') {
+    const r = msg.replyToMessageId;
+    replyTo = {
+      id: r._id || r.id,
+      senderName: r.senderId?.displayName || r.senderId?.username || 'User',
+      text: r.deletedForEveryoneAt
+        ? 'This message was deleted'
+        : r.encryptedPayload?.ciphertext || '',
+    };
+  }
+
+  const myId = currentUserId || getCurrentUserId();
+  const starred = Array.isArray(msg.starredBy)
+    ? msg.starredBy.some((id) => String(id) === String(myId))
+    : false;
+
   return {
     id: msg._id || msg.id,
+    clientMessageId: msg.clientMessageId || null,
     dateGroup: 'Today',
     senderId,
     senderName,
@@ -61,10 +77,10 @@ function mapMessage(msg, participants = []) {
       : msg.encryptedPayload?.ciphertext || '',
     time: formatTime(msg.createdAt),
     status: msg.readBy?.length ? 'read' : msg.deliveredTo?.length ? 'delivered' : 'sent',
-    attachment: null,
-    replyTo: msg.replyToMessageId || null,
+    attachment: msg.attachment?.attachmentId ? msg.attachment : null,
+    replyTo,
     reactions: (msg.reactions || []).map((r) => r.emoji),
-    starred: false,
+    starred,
   };
 }
 
@@ -79,25 +95,30 @@ function mapConversation(conv, currentUserId, groupMap = new Map(), idx = 0) {
     : null;
 
   const otherUser = otherParticipant?.userId;
+  const peerUserId = !isGroup && otherUser?._id ? String(otherUser._id) : null;
   const name = isGroup
     ? group?.name || 'Group Chat'
     : otherUser?.displayName || otherUser?.username || 'Direct Chat';
 
   const selfState = conv.selfState || {};
+  const isOnline = isGroup ? false : Boolean(otherUser?.isOnline);
 
   return {
     id: conv._id,
+    peerUserId,
     groupId: conv.groupId || null,
     type: isGroup ? 'group' : 'personal',
     name,
     initials: getInitials(name),
     avatarColor: palette[idx % palette.length],
-    online: true,
+    online: isOnline,
     lastSeen: isGroup
       ? `${conv.participants?.length || 1} members`
-      : otherUser?.lastSeenAt
-        ? `Last seen ${formatTime(otherUser.lastSeenAt)}`
-        : 'Online',
+      : isOnline
+        ? 'Online'
+        : otherUser?.lastSeenAt
+          ? `Last seen ${formatTime(otherUser.lastSeenAt)}`
+          : 'Offline',
     pinned: Boolean(selfState.isPinned),
     muted: Boolean(selfState.mutedUntil),
     archived: Boolean(selfState.isArchived),
@@ -118,15 +139,18 @@ function mapConversation(conv, currentUserId, groupMap = new Map(), idx = 0) {
   };
 }
 
-let socketListenersBound = false;
+let boundSocket = null;
 
 export const useChatStore = create((set, get) => ({
-  conversations: initialConversations,
-  activeConversationId: initialConversations[0]?.id || null,
-  contacts: initialContacts,
-  calls: initialCalls,
-  devices: initialDevices,
+  conversations: [],
+  activeConversationId: null,
+  contacts: [],
+  calls: [],
+  devices: [],
   activeCall: null,
+  localStream: null,
+  remoteStream: null,
+  pendingOffer: null,
   typingConvId: null,
   toasts: [],
   settings: {
@@ -141,6 +165,19 @@ export const useChatStore = create((set, get) => ({
     soundEnabled: true,
     desktopNotifications: false,
     blockedUsers: [],
+  },
+
+  resetStore: () => {
+    boundSocket = null;
+    set({
+      conversations: [],
+      activeConversationId: null,
+      contacts: [],
+      calls: [],
+      devices: [],
+      activeCall: null,
+      typingConvId: null,
+    });
   },
 
   hydrateFromBackend: async () => {
@@ -190,8 +227,12 @@ export const useChatStore = create((set, get) => ({
           username: u.username ? `@${u.username}` : '@user',
           initials: getInitials(name),
           avatarColor: palette[idx % palette.length],
-          online: true,
-          lastSeen: u.lastSeenAt ? formatTime(u.lastSeenAt) : 'Online',
+          online: Boolean(u.isOnline),
+          lastSeen: u.isOnline
+            ? 'Online'
+            : u.lastSeenAt
+              ? `Last seen ${formatTime(u.lastSeenAt)}`
+              : 'Offline',
           about: u.bio || 'Using Lee Chat',
           phone: '',
           email: '',
@@ -216,18 +257,23 @@ export const useChatStore = create((set, get) => ({
     }
 
     if (callRes.status === 'fulfilled') {
-      const mappedCalls = (callRes.value?.calls || []).map((c) => ({
-        id: c._id,
-        contactId: String(c.calleeIds?.[0] || c.callerId),
-        name: 'Call',
-        initials: 'LC',
-        avatarColor: '#172D75',
-        direction: String(c.callerId) === String(currentUserId) ? 'outgoing' : 'incoming',
-        media: c.callType,
-        status: c.status,
-        duration: c.durationSeconds ? `${c.durationSeconds}s` : c.status,
-        timestamp: formatTime(c.createdAt),
-      }));
+      const mappedCalls = (callRes.value?.calls || []).map((c) => {
+        const isOutgoing = String(c.callerId?._id ?? c.callerId) === String(currentUserId);
+        const peer = isOutgoing ? c.calleeIds?.[0] : c.callerId;
+        const peerName = peer?.displayName || peer?.username || 'User';
+        return {
+          id: c._id,
+          contactId: String(peer?._id ?? peer ?? ''),
+          name: peerName,
+          initials: getInitials(peerName),
+          avatarColor: '#172D75',
+          direction: isOutgoing ? 'outgoing' : 'incoming',
+          media: c.callType,
+          status: c.status,
+          duration: c.durationSeconds ? `${c.durationSeconds}s` : c.status,
+          timestamp: formatTime(c.createdAt),
+        };
+      });
       set({ calls: mappedCalls });
     }
 
@@ -246,24 +292,92 @@ export const useChatStore = create((set, get) => ({
       }));
     }
 
-    // Bind real-time Socket.IO listeners once
-    if (!socketListenersBound && socketService.socket) {
-      socketListenersBound = true;
+    // Ensure real-time Socket.IO listeners are bound if socket is already connected
+    get().bindSocketListeners();
+  },
+
+  bindSocketListeners: () => {
+    // Bind real-time Socket.IO listeners whenever a new socket instance is created
+    if (socketService.socket && boundSocket !== socketService.socket) {
+      boundSocket = socketService.socket;
 
       socketService.on('message:new', ({ message }) => {
         if (!message) return;
         const convId = String(message.conversationId);
+        const existingConv = get().conversations.find((c) => c.id === convId);
+
+        if (!existingConv) {
+          // New conversation started by another user — hydrate so it appears immediately
+          get().hydrateFromBackend();
+          return;
+        }
+
+        const myId = getCurrentUserId();
+        const isIncoming = String(message.senderId?._id ?? message.senderId) !== String(myId);
+        const isViewingConv = get().activeConversationId === convId;
+
         set((state) => ({
           conversations: state.conversations.map((c) => {
             if (c.id !== convId) return c;
-            const exists = c.messages.some((m) => m.id === message._id);
-            if (exists) return c;
+
+            // Deduplicate against both server _id and optimistic clientMessageId
+            const matchIdx = c.messages.findIndex(
+              (m) =>
+                m.id === message._id ||
+                (message.clientMessageId &&
+                  (m.id === message.clientMessageId ||
+                    m.clientMessageId === message.clientMessageId)),
+            );
+
             const mapped = mapMessage(message, c._rawParticipants);
+            if (matchIdx >= 0) {
+              const updatedMessages = [...c.messages];
+              updatedMessages[matchIdx] = mapped;
+              return {
+                ...c,
+                messages: updatedMessages,
+                lastMessageTime: mapped.time,
+              };
+            }
+
             return {
               ...c,
               messages: [...c.messages, mapped],
               lastMessageTime: mapped.time,
-              unreadCount: state.activeConversationId === convId ? 0 : c.unreadCount + 1,
+              unreadCount: isViewingConv ? 0 : c.unreadCount + 1,
+            };
+          }),
+        }));
+
+        if (isIncoming && authService.getAccessToken()) {
+          if (isViewingConv) {
+            chatService.markConversationRead(convId, message._id).catch(() => {});
+          } else {
+            socketService.emit('message:delivered', { messageId: message._id });
+          }
+        }
+      });
+
+      socketService.on('message:status', ({ conversationId, messageId, status, userId }) => {
+        if (!conversationId || !status) return;
+        const myId = getCurrentUserId();
+        if (String(userId) === String(myId)) return;
+
+        set((state) => ({
+          conversations: state.conversations.map((c) => {
+            if (c.id !== String(conversationId)) return c;
+            return {
+              ...c,
+              messages: c.messages.map((m) => {
+                if (String(m.senderId) !== String(myId)) return m;
+                if (status === 'read') {
+                  return { ...m, status: 'read' };
+                }
+                if (status === 'delivered' && m.id === messageId && m.status === 'sent') {
+                  return { ...m, status: 'delivered' };
+                }
+                return m;
+              }),
             };
           }),
         }));
@@ -289,8 +403,127 @@ export const useChatStore = create((set, get) => ({
         }));
       });
 
+      socketService.on('presence:snapshot', ({ userIds }) => {
+        if (!Array.isArray(userIds)) return;
+        const onlineSet = new Set(userIds.map(String));
+        set((state) => ({
+          conversations: state.conversations.map((c) => {
+            if (c.type === 'group' || !c.peerUserId) return c;
+            const isOnline = onlineSet.has(c.peerUserId);
+            return {
+              ...c,
+              online: isOnline,
+              lastSeen: isOnline ? 'Online' : c.lastSeen === 'Online' ? 'Offline' : c.lastSeen,
+            };
+          }),
+          contacts: state.contacts.map((cnt) => {
+            const isOnline = onlineSet.has(String(cnt.id));
+            return {
+              ...cnt,
+              online: isOnline,
+              lastSeen: isOnline ? 'Online' : cnt.lastSeen === 'Online' ? 'Offline' : cnt.lastSeen,
+            };
+          }),
+        }));
+      });
+
+      socketService.on('presence:update', ({ userId, status, lastSeenAt }) => {
+        if (!userId) return;
+        const isOnline = status === 'online';
+        const nextLastSeen = isOnline
+          ? 'Online'
+          : lastSeenAt
+            ? `Last seen ${formatTime(lastSeenAt)}`
+            : 'Offline';
+
+        set((state) => ({
+          conversations: state.conversations.map((c) =>
+            c.type === 'personal' && c.peerUserId === String(userId)
+              ? { ...c, online: isOnline, lastSeen: nextLastSeen }
+              : c
+          ),
+          contacts: state.contacts.map((cnt) =>
+            String(cnt.id) === String(userId)
+              ? { ...cnt, online: isOnline, lastSeen: nextLastSeen }
+              : cnt
+          ),
+        }));
+      });
+
       socketService.on('device:revoked', () => {
         get().addToast('This device session was revoked', 'error');
+      });
+
+      socketService.on('conversation:update', ({ conversationId }) => {
+        const exists = get().conversations.some((c) => c.id === String(conversationId));
+        if (!exists) {
+          get().hydrateFromBackend();
+        }
+      });
+
+      socketService.on('call:incoming', ({ call }) => {
+        if (!call) return;
+        const callerName = call.callerId?.displayName || call.callerId?.username || 'Incoming Call';
+        const callRecord = {
+          id: call._id,
+          contactId: String(call.callerId?._id ?? call.callerId),
+          name: callerName,
+          initials: getInitials(callerName),
+          avatarColor: '#172D75',
+          direction: 'incoming',
+          media: call.callType,
+          status: 'ringing',
+          duration: 'Ringing',
+          timestamp: 'Just now',
+        };
+        startRingtone('incoming');
+        set((state) => ({
+          activeCall: { ...callRecord, media: call.callType },
+          calls: [callRecord, ...state.calls],
+        }));
+      });
+
+      socketService.on('call:offer', ({ callId, fromUserId, sdp, media }) => {
+        if (!sdp) return;
+        set({
+          pendingOffer: { callId, fromUserId, sdp, media },
+        });
+      });
+
+      socketService.on('call:answer', async ({ sdp }) => {
+        if (!sdp) return;
+        stopRingtone();
+        set((state) => ({
+          activeCall: state.activeCall ? { ...state.activeCall, status: 'ongoing' } : null,
+        }));
+        await webrtcService.handleRemoteAnswer(sdp);
+      });
+
+      socketService.on('call:ice-candidate', async ({ candidate }) => {
+        await webrtcService.handleRemoteIceCandidate(candidate);
+      });
+
+      socketService.on('call:status', ({ call }) => {
+        if (!call) return;
+        if (call.status === 'ongoing') {
+          stopRingtone();
+          set((state) => ({
+            activeCall:
+              state.activeCall?.id === call._id
+                ? { ...state.activeCall, status: 'ongoing' }
+                : state.activeCall,
+          }));
+        }
+        if (['ended', 'missed', 'rejected'].includes(call.status)) {
+          stopRingtone();
+          webrtcService.cleanup();
+          set((state) => ({
+            activeCall: state.activeCall?.id === call._id ? null : state.activeCall,
+            localStream: null,
+            remoteStream: null,
+            pendingOffer: null,
+          }));
+        }
       });
     }
   },
@@ -339,12 +572,13 @@ export const useChatStore = create((set, get) => ({
     const clientMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const newMessage = {
       id: clientMessageId,
+      clientMessageId,
       dateGroup: 'Today',
       senderId: sender.id,
       senderName: sender.fullName,
       text,
       time: now,
-      status: 'delivered',
+      status: 'sent',
       attachment,
       replyTo,
       reactions: [],
@@ -369,12 +603,36 @@ export const useChatStore = create((set, get) => ({
     }
 
     try {
+      let messageType = 'text';
+      let ciphertext = text || '';
+      let attachmentMeta = null;
+
+      if (attachment?.file) {
+        const uploadRes = await chatService.uploadMedia(convId, attachment.file);
+        const att = uploadRes?.attachment;
+        messageType = attachment.kind === 'image' ? 'image' : attachment.kind === 'audio' ? 'voice' : 'document';
+        ciphertext = text || `[Attachment: ${att?.originalName || attachment.name}]`;
+        if (att?._id) {
+          attachmentMeta = {
+            attachmentId: att._id,
+            kind: attachment.kind,
+            name: att.originalName || attachment.name,
+            size: attachment.size,
+            mimeType: att.mimeType,
+          };
+        }
+      } else if (attachment) {
+        messageType = attachment.kind === 'audio' ? 'voice' : 'document';
+        ciphertext = text || attachment.name || '[attachment]';
+      }
+
       const res = await chatService.sendMessage(convId, {
         clientMessageId,
-        messageType: attachment ? 'document' : 'text',
+        messageType,
         encryptedPayload: {
-          ciphertext: text || attachment?.name || '[attachment]',
+          ciphertext,
         },
+        ...(attachmentMeta ? { attachment: attachmentMeta } : {}),
         ...(replyTo?.id ? { replyToMessageId: replyTo.id } : {}),
       });
 
@@ -386,7 +644,9 @@ export const useChatStore = create((set, get) => ({
               ? {
                   ...c,
                   messages: c.messages.map((m) =>
-                    m.id === clientMessageId ? { ...m, id: saved._id } : m
+                    m.id === clientMessageId
+                      ? { ...m, id: saved._id, ...(attachmentMeta ? { attachment: attachmentMeta } : {}) }
+                      : m
                   ),
                 }
               : c
@@ -436,6 +696,9 @@ export const useChatStore = create((set, get) => ({
             }
       ),
     }));
+    if (authService.getAccessToken() && !String(msgId).startsWith('msg_')) {
+      chatService.toggleStarMessage(msgId).catch(() => {});
+    }
     get().addToast('Updated starred messages', 'success');
   },
 
@@ -480,62 +743,59 @@ export const useChatStore = create((set, get) => ({
     get().addToast('Conversation archive status updated', 'info');
   },
 
-  createConversation: async ({ name, type = 'personal', description = '', members = [] }) => {
-    if (authService.getAccessToken()) {
-      try {
-        if (type === 'group') {
-          const memberIds = members.map((m) => m.id).filter(Boolean);
-          const res = await chatService.createGroup({ name, description, memberIds });
-          const g = res?.group;
-          if (g) {
-            await get().hydrateFromBackend();
-            set({ activeConversationId: g.conversationId });
-            get().addToast(`Created group "${name}"`, 'success');
-            return g.conversationId;
-          }
-        } else {
-          const searchRes = await chatService.searchUsers(name.replace(/^@/, ''));
-          const foundUser = searchRes?.users?.[0];
-          if (foundUser?._id) {
-            const convRes = await chatService.createDirectConversation(foundUser._id);
-            const conv = convRes?.conversation;
-            if (conv?._id) {
-              await get().hydrateFromBackend();
-              set({ activeConversationId: conv._id });
-              get().addToast(`Started chat with "${foundUser.displayName || name}"`, 'success');
-              return conv._id;
-            }
-          }
-        }
-      } catch (err) {
-        get().addToast(err.message || 'Could not create conversation on server', 'error');
-      }
+  createConversation: async ({
+    name,
+    type = 'personal',
+    description = '',
+    members = [],
+    participantId = null,
+  }) => {
+    if (!authService.getAccessToken()) {
+      get().addToast('Please sign in first', 'error');
+      return null;
     }
 
-    const id = `conv_${Date.now()}`;
-    const conv = {
-      id,
-      type,
-      name,
-      initials: getInitials(name),
-      avatarColor: palette[get().conversations.length % palette.length],
-      online: true,
-      lastSeen: type === 'group' ? `${members.length || 1} members` : 'Online',
-      pinned: false,
-      muted: false,
-      archived: false,
-      unreadCount: 0,
-      lastMessageTime: 'Just now',
-      description,
-      members: type === 'group' ? members : undefined,
-      messages: [],
-    };
-    set((state) => ({
-      conversations: [conv, ...state.conversations],
-      activeConversationId: id,
-    }));
-    get().addToast(`Created ${type === 'group' ? 'group' : 'conversation'} "${name}"`, 'success');
-    return id;
+    try {
+      if (type === 'group') {
+        const memberIds = members.map((m) => m.id).filter(Boolean);
+        const res = await chatService.createGroup({ name, description, memberIds });
+        const g = res?.group;
+        if (g) {
+          await get().hydrateFromBackend();
+          set({ activeConversationId: g.conversationId });
+          get().addToast(`Created group "${name}"`, 'success');
+          return g.conversationId;
+        }
+        return null;
+      }
+
+      let targetUserId = participantId;
+      let targetDisplayName = name;
+
+      if (!targetUserId) {
+        const searchRes = await chatService.searchUsers(name.replace(/^@/, ''));
+        const foundUser = searchRes?.users?.[0];
+        if (!foundUser?._id) {
+          get().addToast(`No user found matching "${name}"`, 'error');
+          return null;
+        }
+        targetUserId = foundUser._id;
+        targetDisplayName = foundUser.displayName || foundUser.username;
+      }
+
+      const convRes = await chatService.createDirectConversation(targetUserId);
+      const conv = convRes?.conversation;
+      if (conv?._id) {
+        await get().hydrateFromBackend();
+        set({ activeConversationId: conv._id });
+        get().addToast(`Started chat with "${targetDisplayName}"`, 'success');
+        return conv._id;
+      }
+      return null;
+    } catch (err) {
+      get().addToast(err.message || 'Could not create conversation', 'error');
+      return null;
+    }
   },
 
   addGroupMember: async (convId, member) => {
@@ -584,38 +844,25 @@ export const useChatStore = create((set, get) => ({
     get().addToast('Removed member from group', 'info');
   },
 
-  addContact: async ({ name, phone, email, about }) => {
-    if (authService.getAccessToken()) {
-      try {
-        const searchRes = await chatService.searchUsers(name.replace(/^@/, ''));
-        const found = searchRes?.users?.[0];
-        if (found?._id) {
-          await chatService.addContact({ contactUserId: found._id, nickname: name });
-          await get().hydrateFromBackend();
-          get().addToast(`Added ${name} to contacts`, 'success');
-          return;
-        }
-      } catch (err) {
-        get().addToast(err.message || 'Could not add contact', 'error');
-        return;
-      }
+  addContact: async ({ name }) => {
+    if (!authService.getAccessToken()) {
+      get().addToast('Please sign in first', 'error');
+      return;
     }
 
-    const id = `cnt_${Date.now()}`;
-    const contact = {
-      id,
-      name,
-      username: `@${name.toLowerCase().replace(/\s+/g, '')}`,
-      initials: getInitials(name),
-      avatarColor: palette[get().contacts.length % palette.length],
-      online: true,
-      lastSeen: 'Online',
-      about: about || 'Using Lee Chat',
-      phone: phone || '',
-      email: email || '',
-    };
-    set((state) => ({ contacts: [...state.contacts, contact] }));
-    get().addToast(`Added ${name} to contacts`, 'success');
+    try {
+      const searchRes = await chatService.searchUsers(name.replace(/^@/, ''));
+      const found = searchRes?.users?.[0];
+      if (!found?._id) {
+        get().addToast(`No user found matching "${name}"`, 'error');
+        return;
+      }
+      await chatService.addContact({ contactUserId: found._id, nickname: name });
+      await get().hydrateFromBackend();
+      get().addToast(`Added ${name} to contacts`, 'success');
+    } catch (err) {
+      get().addToast(err.message || 'Could not add contact', 'error');
+    }
   },
 
   startCall: async ({ contactId, name, initials, avatarColor, media }) => {
@@ -627,8 +874,9 @@ export const useChatStore = create((set, get) => ({
           callType: media === 'video' ? 'video' : 'audio',
         });
         if (res?.call?._id) callId = res.call._id;
-      } catch {
-        // fallback to local call state
+      } catch (err) {
+        get().addToast(err.message || 'Could not start call', 'error');
+        return;
       }
     }
 
@@ -640,22 +888,75 @@ export const useChatStore = create((set, get) => ({
       avatarColor,
       direction: 'outgoing',
       media,
-      status: 'completed',
-      duration: 'Active',
+      status: 'ringing',
+      duration: 'Calling',
       timestamp: 'Just now',
     };
+    startRingtone('outgoing');
     set((state) => ({
       activeCall: { ...callRecord, media },
       calls: [callRecord, ...state.calls],
     }));
+
+    if (contactId && !String(contactId).startsWith('cnt_')) {
+      try {
+        await webrtcService.startOutgoingCall({
+          targetUserId: contactId,
+          callId,
+          media,
+          onLocalStream: (stream) => set({ localStream: stream }),
+          onRemoteStream: (stream) => set({ remoteStream: stream }),
+        });
+      } catch (err) {
+        stopRingtone();
+        webrtcService.cleanup();
+        set({ activeCall: null, localStream: null, remoteStream: null });
+        get().addToast(err.message || 'Microphone/camera permission denied', 'error');
+      }
+    }
+  },
+
+  acceptCall: async () => {
+    const active = get().activeCall;
+    const offer = get().pendingOffer;
+    if (!active) return;
+
+    stopRingtone();
+    set((state) => ({
+      activeCall: state.activeCall ? { ...state.activeCall, status: 'ongoing' } : null,
+    }));
+
+    if (authService.getAccessToken() && !String(active.id).startsWith('call_')) {
+      chatService.updateCallStatus(active.id, 'ongoing').catch(() => {});
+    }
+
+    if (offer?.sdp) {
+      try {
+        await webrtcService.acceptIncomingCall({
+          targetUserId: offer.fromUserId || active.contactId,
+          callId: active.id,
+          offerSdp: offer.sdp,
+          media: active.media,
+          onLocalStream: (stream) => set({ localStream: stream }),
+          onRemoteStream: (stream) => set({ remoteStream: stream }),
+        });
+      } catch (err) {
+        get().addToast(err.message || 'Could not access microphone/camera', 'error');
+        get().endCall();
+      }
+    }
   },
 
   endCall: () => {
     const active = get().activeCall;
+    stopRingtone();
+    webrtcService.cleanup();
     if (authService.getAccessToken() && active?.id && !String(active.id).startsWith('call_')) {
-      chatService.updateCallStatus(active.id, 'ended').catch(() => {});
+      const nextStatus =
+        active.direction === 'incoming' && active.status === 'ringing' ? 'rejected' : 'ended';
+      chatService.updateCallStatus(active.id, nextStatus).catch(() => {});
     }
-    set({ activeCall: null });
+    set({ activeCall: null, localStream: null, remoteStream: null, pendingOffer: null });
   },
 
   linkDemoDevice: ({ name, os, category }) => {

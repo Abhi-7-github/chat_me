@@ -2,6 +2,7 @@ import { Conversation } from '../../models/Conversation.js';
 import { User } from '../../models/User.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { isBlockedBetween } from '../privacy/privacy.service.js';
+import { joinUserToConversation } from '../../sockets/socket.emitter.js';
 
 function buildDirectKey(userA, userB) {
   const [first, second] = [String(userA), String(userB)].sort();
@@ -82,6 +83,8 @@ export async function getOrCreateDirectConversation({ currentUserId, participant
       'username displayName avatarUrl lastSeenAt',
     );
     created = true;
+    joinUserToConversation(currentUserId, conversation._id);
+    joinUserToConversation(participantId, conversation._id);
   }
 
   return {

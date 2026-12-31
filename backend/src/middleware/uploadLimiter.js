@@ -51,13 +51,15 @@ export const mediaUpload = multer({
     files: 1,
   },
   fileFilter(_req, file, cb) {
-    if (!ALLOWED_MIME_TYPES.has(file.mimetype)) {
+    const baseMime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_MIME_TYPES.has(baseMime)) {
       return cb(
         new ApiError(400, `Unsupported media MIME type: ${file.mimetype}`, {
           code: 'UNSUPPORTED_MEDIA_TYPE',
         }),
       );
     }
+    file.mimetype = baseMime;
     return cb(null, true);
   },
 });

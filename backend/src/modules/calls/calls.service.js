@@ -29,6 +29,11 @@ export async function initiateCall({ callerId, callerDeviceId, payload }) {
     status: 'ringing',
   });
 
+  await call.populate([
+    { path: 'callerId', select: 'username displayName' },
+    { path: 'calleeIds', select: 'username displayName' },
+  ]);
+
   const callJson = call.toJSON();
   for (const calleeId of uniqueCallees) {
     emitToUser(calleeId, SOCKET_EVENTS.CALL_INCOMING, { call: callJson });
@@ -42,7 +47,9 @@ export async function listUserCalls(userId, limit = 30) {
     $or: [{ callerId: userId }, { calleeIds: userId }],
   })
     .sort({ createdAt: -1 })
-    .limit(limit);
+    .limit(limit)
+    .populate('callerId', 'username displayName')
+    .populate('calleeIds', 'username displayName');
 }
 
 export async function updateCallStatus({ callId, userId, status }) {

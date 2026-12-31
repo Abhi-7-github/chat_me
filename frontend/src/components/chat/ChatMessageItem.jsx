@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   Star,
 } from 'lucide-react';
+import { chatService } from '../../services/chatService';
 
 const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '✅'];
 
@@ -76,12 +77,27 @@ export default function ChatMessageItem({
           <p className="whitespace-pre-wrap break-words">{message.text}</p>
 
           {message.attachment && (
-            <div
-              className={`mt-2 flex items-center gap-2.5 p-2 rounded-xl border text-xs ${
+            <button
+              type="button"
+              onClick={async () => {
+                if (!message.attachment?.attachmentId) return;
+                try {
+                  const blob = await chatService.downloadMediaBlob(
+                    message.attachment.attachmentId
+                  );
+                  const url = URL.createObjectURL(blob);
+                  window.open(url, '_blank', 'noopener,noreferrer');
+                  setTimeout(() => URL.revokeObjectURL(url), 60000);
+                } catch {
+                  // ignore download error
+                }
+              }}
+              className={`mt-2 w-full text-left flex items-center gap-2.5 p-2 rounded-xl border text-xs cursor-pointer hover:opacity-90 ${
                 isOwn
                   ? 'bg-white/10 border-white/20 text-white'
                   : 'bg-[#FFFFFF] border-[#E2E8F0] text-[#172554]'
               }`}
+              title={message.attachment.attachmentId ? 'Click to view attachment' : undefined}
             >
               {message.attachment.kind === 'image' ? (
                 <ImageIcon size={16} className="text-[#FF7A18] shrink-0" />
@@ -92,7 +108,7 @@ export default function ChatMessageItem({
                 <div className="font-medium truncate">{message.attachment.name}</div>
                 <div className="text-[10px] opacity-75">{message.attachment.size}</div>
               </div>
-            </div>
+            </button>
           )}
 
           {message.reactions && message.reactions.length > 0 && (
@@ -178,7 +194,11 @@ export default function ChatMessageItem({
         <span>{message.time}</span>
         {isOwn && (
           <span className={message.status === 'read' ? 'text-[#FF7A18]' : 'text-[#64748B]'}>
-            {message.status === 'read' ? <CheckCheck size={13} /> : <Check size={13} />}
+            {message.status === 'read' || message.status === 'delivered' ? (
+              <CheckCheck size={13} />
+            ) : (
+              <Check size={13} />
+            )}
           </span>
         )}
       </div>

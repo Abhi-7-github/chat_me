@@ -10,8 +10,8 @@ export default function LoginPage() {
   const navigate = useNavigate();
   const loginSuccess = useAuthStore((s) => s.loginSuccess);
 
-  const [identifier, setIdentifier] = useState('alex@leechat.dev');
-  const [password, setPassword] = useState('password123');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);

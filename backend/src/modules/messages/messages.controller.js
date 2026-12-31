@@ -53,6 +53,14 @@ export const reactMessage = asyncHandler(async (req, res) => {
   return sendResponse(res, 200, result, 'Reaction updated');
 });
 
+export const starMessage = asyncHandler(async (req, res) => {
+  const result = await messagesService.toggleStarMessage({
+    messageId: req.params.messageId,
+    userId: req.user.id,
+  });
+  return sendResponse(res, 200, result, 'Star status updated');
+});
+
 export const markRead = asyncHandler(async (req, res) => {
   const result = await messagesService.markConversationRead({
     conversationId: req.params.conversationId,

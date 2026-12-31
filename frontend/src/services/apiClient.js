@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { socketService } from './socketService';
 
 const ACCESS_TOKEN_KEY = 'lee_chat_access_token';
 const REFRESH_TOKEN_KEY = 'lee_chat_refresh_token';
@@ -48,6 +49,7 @@ apiClient.interceptors.response.use(
                 if (tokens?.accessToken && tokens?.refreshToken) {
                   localStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
                   localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+                  socketService.updateToken(tokens.accessToken);
                   return tokens.accessToken;
                 }
                 throw new Error('Invalid refresh response');

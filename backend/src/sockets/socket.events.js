@@ -20,6 +20,7 @@ export const SOCKET_EVENTS = {
   MESSAGE_REACTION: 'message:reaction',
   CONVERSATION_UPDATE: 'conversation:update',
   TYPING_UPDATE: 'typing:update',
+  PRESENCE_SNAPSHOT: 'presence:snapshot',
   DEVICE_REVOKED: 'device:revoked',
   CALL_INCOMING: 'call:incoming',
   CALL_STATUS: 'call:status',

@@ -1,11 +1,23 @@
 import { create } from 'zustand';
-import { defaultUser } from '../data/mockData';
 import { authService, mapBackendUser } from '../services/authService';
 import { chatService } from '../services/chatService';
 import { socketService } from '../services/socketService';
 import { useChatStore } from './useChatStore';
 
 const AUTH_STORAGE_KEY = 'lee_chat_auth_session';
+
+const emptyUser = {
+  id: null,
+  fullName: '',
+  username: '',
+  email: '',
+  phone: '',
+  about: '',
+  avatarUrl: null,
+  avatarColor: '#172D75',
+  initials: 'LC',
+  status: 'Offline',
+};
 
 function loadInitialAuth() {
   const token = authService.getAccessToken();
@@ -15,7 +27,7 @@ function loadInitialAuth() {
       const parsed = JSON.parse(raw);
       return {
         isAuthenticated: Boolean(parsed.isAuthenticated),
-        user: parsed.user || defaultUser,
+        user: parsed.user || emptyUser,
       };
     }
   } catch {
@@ -23,17 +35,21 @@ function loadInitialAuth() {
   }
   return {
     isAuthenticated: false,
-    user: defaultUser,
+    user: emptyUser,
   };
 }
 
 const initial = loadInitialAuth();
 
-function connectAndHydrate() {
+async function connectAndHydrate() {
   const token = authService.getAccessToken();
   if (!token) return;
-  socketService.connect(token);
-  useChatStore.getState().hydrateFromBackend();
+  await useChatStore.getState().hydrateFromBackend();
+  const freshToken = authService.getAccessToken();
+  if (freshToken) {
+    socketService.connect(freshToken);
+    useChatStore.getState().bindSocketListeners();
+  }
 }
 
 if (initial.isAuthenticated) {
@@ -60,7 +76,7 @@ export const useAuthStore = create((set) => ({
       }
     }
 
-    const nextUser = { ...defaultUser, ...resolvedUser };
+    const nextUser = { ...emptyUser, ...resolvedUser };
     try {
       localStorage.setItem(
         AUTH_STORAGE_KEY,
@@ -76,15 +92,16 @@ export const useAuthStore = create((set) => ({
   logout: () => {
     authService.logout();
     socketService.disconnect();
+    useChatStore.getState().resetStore();
     try {
       localStorage.setItem(
         AUTH_STORAGE_KEY,
-        JSON.stringify({ isAuthenticated: false, user: defaultUser })
+        JSON.stringify({ isAuthenticated: false, user: emptyUser })
       );
     } catch {
       // ignore
     }
-    set({ isAuthenticated: false, user: defaultUser });
+    set({ isAuthenticated: false, user: emptyUser });
   },
 
   updateProfile: async (updates) => {
