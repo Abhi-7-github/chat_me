@@ -39,17 +39,22 @@ export default function CallOverlay() {
   useEffect(() => {
     if (remoteAudioRef.current && remoteStream) {
       remoteAudioRef.current.srcObject = remoteStream;
+      remoteAudioRef.current.muted = activeCall?.media === 'video' || !speakerOn;
+      remoteAudioRef.current.play?.().catch(() => {});
     }
     if (remoteVideoRef.current && remoteStream) {
       remoteVideoRef.current.srcObject = remoteStream;
+      remoteVideoRef.current.muted = !speakerOn;
+      remoteVideoRef.current.play?.().catch(() => {});
     }
-  }, [remoteStream]);
+  }, [remoteStream, localStream, activeCall?.media, activeCall?.status, speakerOn]);
 
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
+      localVideoRef.current.play?.().catch(() => {});
     }
-  }, [localStream]);
+  }, [localStream, activeCall?.media, activeCall?.status]);
 
   const handleToggleMic = () => {
     const next = !micMuted;

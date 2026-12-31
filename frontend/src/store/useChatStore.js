@@ -483,11 +483,28 @@ export const useChatStore = create((set, get) => ({
         }));
       });
 
-      socketService.on('call:offer', ({ callId, fromUserId, sdp, media }) => {
+      socketService.on('call:offer', async ({ callId, fromUserId, sdp, media }) => {
         if (!sdp) return;
-        set({
-          pendingOffer: { callId, fromUserId, sdp, media },
-        });
+        const offer = { callId, fromUserId, sdp, media };
+        set({ pendingOffer: offer });
+
+        // If user already clicked Accept before the caller's webcam offer arrived, complete WebRTC now
+        const active = get().activeCall;
+        if (active && active.status === 'ongoing' && !webrtcService.pc) {
+          try {
+            await webrtcService.acceptIncomingCall({
+              targetUserId: fromUserId || active.contactId,
+              callId: active.id,
+              offerSdp: sdp,
+              media: active.media,
+              onLocalStream: (stream) => set({ localStream: stream }),
+              onRemoteStream: (stream) => set({ remoteStream: stream }),
+            });
+          } catch (err) {
+            get().addToast(err.message || 'Could not access microphone/camera', 'error');
+            get().endCall();
+          }
+        }
       });
 
       socketService.on('call:answer', async ({ sdp }) => {
@@ -499,8 +516,8 @@ export const useChatStore = create((set, get) => ({
         await webrtcService.handleRemoteAnswer(sdp);
       });
 
-      socketService.on('call:ice-candidate', async ({ candidate }) => {
-        await webrtcService.handleRemoteIceCandidate(candidate);
+      socketService.on('call:ice-candidate', async ({ candidate, callId }) => {
+        await webrtcService.handleRemoteIceCandidate(candidate, callId);
       });
 
       socketService.on('call:status', ({ call }) => {
