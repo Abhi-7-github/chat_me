@@ -78,5 +78,6 @@ router.post(
   validateRequest(reactMessageSchema),
   messagesController.reactMessage,
 );
+router.post('/messages/:messageId/star', authenticate, messagesController.starMessage);
 
 export default router;

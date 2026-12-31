@@ -40,6 +40,16 @@ export const sendMessageSchema = {
       .enum(['text', 'image', 'video', 'audio', 'voice', 'document', 'system'])
       .default('text'),
     encryptedPayload: encryptedPayloadSchema,
+    attachment: z
+      .object({
+        attachmentId: z.string().regex(objectIdRegex, 'Invalid attachmentId'),
+        kind: z.string().trim().max(32).optional(),
+        name: z.string().trim().max(255).optional(),
+        size: z.string().trim().max(64).optional(),
+        mimeType: z.string().trim().max(128).optional(),
+      })
+      .nullable()
+      .optional(),
     replyToMessageId: z.string().regex(objectIdRegex, 'Invalid replyToMessageId').nullable().optional(),
     forwardedFrom: z
       .object({

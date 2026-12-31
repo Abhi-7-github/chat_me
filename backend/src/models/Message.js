@@ -76,6 +76,13 @@ const messageSchema = new mongoose.Schema(
       ref: 'Message',
       default: null,
     },
+    attachment: {
+      attachmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Attachment', default: null },
+      kind: { type: String, default: null },
+      name: { type: String, default: null },
+      size: { type: String, default: null },
+      mimeType: { type: String, default: null },
+    },
     forwardedFrom: {
       messageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Message', default: null },
       conversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Conversation', default: null },
@@ -95,6 +102,11 @@ const messageSchema = new mongoose.Schema(
     editedAt: {
       type: Date,
       default: null,
+    },
+    starredBy: {
+      type: [mongoose.Schema.Types.ObjectId],
+      ref: 'User',
+      default: [],
     },
     deletedFor: {
       type: [mongoose.Schema.Types.ObjectId],

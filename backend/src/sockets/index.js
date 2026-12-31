@@ -15,6 +15,16 @@ import { emitToUser, setIO } from './socket.emitter.js';
 import { SOCKET_EVENTS } from './socket.events.js';
 
 const objectIdRegex = /^[a-f\d]{24}$/i;
+const onlineUserSockets = new Map();
+
+export function isUserOnline(userId) {
+  const sockets = onlineUserSockets.get(String(userId));
+  return Boolean(sockets && sockets.size > 0);
+}
+
+export function getOnlineUserIds() {
+  return Array.from(onlineUserSockets.keys());
+}
 
 const socketSendSchema = z.object({
   conversationId: z.string().regex(objectIdRegex),
@@ -66,15 +76,67 @@ export function initSocketServer(httpServer) {
     try {
       await socket.join([`user:${userId}`, `device:${deviceId}`]);
 
-      const conversations = await Conversation.find({ 'participants.userId': userId }).select(
-        '_id',
-      );
+      let userSockets = onlineUserSockets.get(userId);
+      if (!userSockets) {
+        userSockets = new Set();
+        onlineUserSockets.set(userId, userSockets);
+      }
+      const wasOffline = userSockets.size === 0;
+      userSockets.add(socket.id);
+
+      const now = new Date();
+      const [userDoc, conversations] = await Promise.all([
+        User.findByIdAndUpdate(userId, { $set: { lastSeenAt: now } }, { new: true }).select(
+          'privacy',
+        ),
+        Conversation.find({ 'participants.userId': userId }).select('_id'),
+      ]);
+
       if (conversations.length > 0) {
         await socket.join(conversations.map((c) => `conv:${String(c._id)}`));
+      }
+
+      // Send currently online users to this newly connected socket
+      socket.emit(SOCKET_EVENTS.PRESENCE_SNAPSHOT, {
+        userIds: getOnlineUserIds(),
+      });
+
+      if (wasOffline && userDoc?.privacy?.onlineVisibility !== 'nobody') {
+        socket.broadcast.emit(SOCKET_EVENTS.PRESENCE_UPDATE, {
+          userId,
+          status: 'online',
+          lastSeenAt: now,
+        });
       }
     } catch (error) {
       logger.error({ err: error, userId, deviceId }, 'Failed to join initial socket rooms');
     }
+
+    socket.on('disconnect', async () => {
+      const userSockets = onlineUserSockets.get(userId);
+      if (!userSockets) return;
+      userSockets.delete(socket.id);
+      if (userSockets.size === 0) {
+        onlineUserSockets.delete(userId);
+        const now = new Date();
+        try {
+          const userDoc = await User.findByIdAndUpdate(
+            userId,
+            { $set: { lastSeenAt: now } },
+            { new: true },
+          ).select('privacy');
+          if (userDoc?.privacy?.onlineVisibility !== 'nobody') {
+            socket.broadcast.emit(SOCKET_EVENTS.PRESENCE_UPDATE, {
+              userId,
+              status: 'offline',
+              lastSeenAt: userDoc?.privacy?.lastSeenVisibility === 'nobody' ? null : now,
+            });
+          }
+        } catch {
+          // Ignore disconnect cleanup errors
+        }
+      }
+    });
 
     socket.on(SOCKET_EVENTS.CONVERSATION_JOIN, async (payload, ack) => {
       try {

@@ -35,12 +35,12 @@ export default function ContactsPage() {
 
   const handleStartChat = (contact) => {
     const existing = conversations.find(
-      (c) => c.type === 'personal' && c.name.toLowerCase() === contact.name.toLowerCase()
+      (c) => c.type === 'personal' && (c.peerUserId === contact.id || c.name.toLowerCase() === contact.name.toLowerCase())
     );
     if (existing) {
       selectConversation(existing.id);
     } else {
-      createConversation({ name: contact.name, type: 'personal' });
+      createConversation({ name: contact.name, type: 'personal', participantId: contact.id });
     }
     navigate('/chats');
   };

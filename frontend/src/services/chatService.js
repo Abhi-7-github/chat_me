@@ -48,6 +48,11 @@ export const chatService = {
     return data?.data || data;
   },
 
+  async toggleStarMessage(messageId) {
+    const { data } = await apiClient.post(`/messages/${messageId}/star`);
+    return data?.data || data;
+  },
+
   // Groups
   async fetchGroups() {
     const { data } = await apiClient.get('/groups');
@@ -142,5 +147,12 @@ export const chatService = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
     return data?.data || data;
+  },
+
+  async downloadMediaBlob(attachmentId) {
+    const response = await apiClient.get(`/media/${attachmentId}/download`, {
+      responseType: 'blob',
+    });
+    return response.data;
   },
 };
