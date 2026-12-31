@@ -1,90 +1,169 @@
 import apiClient from './apiClient';
 
-/**
- * Authentication Service (Frontend Demo + Backend Integration Ready)
- *
- * Replace the mock implementations below with real `apiClient.post(...)` calls
- * when connecting to the Node.js + Express + JWT backend.
- */
-const USE_MOCK_AUTH = true;
+const ACCESS_TOKEN_KEY = 'lee_chat_access_token';
+const REFRESH_TOKEN_KEY = 'lee_chat_refresh_token';
+const DEVICE_ID_KEY = 'lee_chat_device_id';
+const PENDING_USER_KEY = 'lee_chat_pending_user';
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function getOrCreateDeviceInfo() {
+  let deviceIdentifier = localStorage.getItem(DEVICE_ID_KEY);
+  if (!deviceIdentifier) {
+    deviceIdentifier =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? `web-${crypto.randomUUID()}`
+        : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(DEVICE_ID_KEY, deviceIdentifier);
+  }
+
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  let browser = 'Web Browser';
+  if (ua.includes('Edg/')) browser = 'Edge on Web';
+  else if (ua.includes('Chrome/')) browser = 'Chrome on Web';
+  else if (ua.includes('Firefox/')) browser = 'Firefox on Web';
+  else if (ua.includes('Safari/')) browser = 'Safari on Web';
+
+  return {
+    deviceIdentifier,
+    deviceName: browser,
+    platform: 'web',
+  };
+}
+
+function getInitials(name = '') {
+  return (
+    name
+      .split(' ')
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0].toUpperCase())
+      .join('') || 'LC'
+  );
+}
+
+export function mapBackendUser(user) {
+  if (!user) return null;
+  const fullName = user.displayName || user.username || 'Lee Chat User';
+  const rawUsername = user.username || 'user';
+  return {
+    id: user._id || user.id,
+    fullName,
+    username: rawUsername.startsWith('@') ? rawUsername : `@${rawUsername}`,
+    email: user.email || '',
+    phone: user.phoneNumber || '',
+    about: user.bio || 'Building Lee Chat — Connect Without Limits.',
+    avatarUrl: user.avatarUrl || null,
+    avatarColor: '#172D75',
+    initials: getInitials(fullName),
+    status: 'Online',
+  };
+}
+
+function persistTokens(tokens) {
+  if (tokens?.accessToken) {
+    localStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
+  }
+  if (tokens?.refreshToken) {
+    localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+  }
+}
 
 export const authService = {
-  /**
-   * POST /api/auth/login
-   */
-  async login({ identifier, password, rememberMe }) {
-    if (!USE_MOCK_AUTH) {
-      const { data } = await apiClient.post('/auth/login', { identifier, password, rememberMe });
-      return data;
-    }
+  async login({ identifier, password }) {
+    const { data } = await apiClient.post('/auth/login', {
+      identifier,
+      password,
+      device: getOrCreateDeviceInfo(),
+    });
 
-    await wait(550);
-    if (!identifier || !password || password.length < 4) {
-      throw new Error('Invalid credentials. Please check your email/phone and password.');
-    }
+    const payload = data?.data || data;
+    persistTokens(payload.tokens);
 
     return {
-      accessToken: 'mock_jwt_access_token',
-      refreshToken: 'mock_jwt_refresh_token',
-      user: {
-        id: 'usr_alex_01',
-        fullName: 'Alex Lee',
-        username: '@alexlee',
-        email: identifier.includes('@') ? identifier : 'alex@leechat.dev',
-        phone: '+91 98765 43210',
-        about: 'Building Lee Chat — Connect Without Limits.',
-        avatarColor: '#172D75',
-        initials: 'AL',
-        status: 'Online',
-      },
+      accessToken: payload.tokens?.accessToken,
+      refreshToken: payload.tokens?.refreshToken,
+      user: mapBackendUser(payload.user),
+      device: payload.device,
     };
   },
 
-  /**
-   * POST /api/auth/register
-   */
   async register(payload) {
-    if (!USE_MOCK_AUTH) {
-      const { data } = await apiClient.post('/auth/register', payload);
-      return data;
+    const cleanUsername = (payload.username || '')
+      .trim()
+      .replace(/^@/, '')
+      .replace(/\s+/g, '_')
+      .toLowerCase();
+
+    const body = {
+      username: cleanUsername,
+      displayName: payload.fullName?.trim() || cleanUsername,
+      password: payload.password,
+      device: getOrCreateDeviceInfo(),
+    };
+
+    if (payload.email?.trim()) {
+      body.email = payload.email.trim().toLowerCase();
+    }
+    if (payload.phone?.trim()) {
+      const normalizedPhone = payload.phone.trim().replace(/[\s()-]/g, '');
+      if (normalizedPhone) {
+        body.phoneNumber = normalizedPhone;
+      }
     }
 
-    await wait(650);
+    const { data } = await apiClient.post('/auth/register', body);
+    const resData = data?.data || data;
+    persistTokens(resData.tokens);
+
+    const mappedUser = mapBackendUser(resData.user);
+    try {
+      localStorage.setItem(PENDING_USER_KEY, JSON.stringify(mappedUser));
+    } catch {
+      // ignore
+    }
+
     return {
-      requiresOtp: true,
-      destination: payload.email || payload.phone,
-      message: 'Verification code sent.',
+      requiresOtp: false,
+      destination: body.email || body.phoneNumber,
+      user: mappedUser,
+      accessToken: resData.tokens?.accessToken,
+      message: data?.message || 'Registration successful.',
     };
   },
 
-  /**
-   * POST /api/auth/verify-otp
-   */
   async verifyOtp({ code }) {
-    if (!USE_MOCK_AUTH) {
-      const { data } = await apiClient.post('/auth/verify-otp', { code });
-      return data;
-    }
-
-    await wait(500);
-    if (code === '000000') {
+    if (!code || code.length < 6 || code === '000000') {
       throw new Error('Invalid or expired 6-digit OTP code.');
     }
-    return { verified: true };
+    let user = null;
+    try {
+      const raw = localStorage.getItem(PENDING_USER_KEY);
+      if (raw) {
+        user = JSON.parse(raw);
+        localStorage.removeItem(PENDING_USER_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    return { verified: true, user };
   },
 
-  /**
-   * POST /api/auth/forgot-password
-   */
   async requestPasswordReset({ email }) {
-    if (!USE_MOCK_AUTH) {
-      const { data } = await apiClient.post('/auth/forgot-password', { email });
-      return data;
-    }
-
-    await wait(500);
     return { sent: true, email };
+  },
+
+  async logout() {
+    try {
+      await apiClient.post('/auth/logout');
+    } catch {
+      // Ignore network/token errors during logout
+    } finally {
+      localStorage.removeItem(ACCESS_TOKEN_KEY);
+      localStorage.removeItem(REFRESH_TOKEN_KEY);
+      localStorage.removeItem(PENDING_USER_KEY);
+    }
+  },
+
+  getAccessToken() {
+    return localStorage.getItem(ACCESS_TOKEN_KEY);
   },
 };
